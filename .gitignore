@@ -1,0 +1,4 @@
+__pycache__/
+.apk_cache.json
+.env
+flapp.apk
