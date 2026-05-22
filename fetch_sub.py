@@ -35,13 +35,16 @@ import json
 import os
 import re
 import sys
+import urllib.parse
 import zipfile
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
+import dns.resolver
 import requests
 from Crypto.Cipher import AES
 from Crypto.Util.Padding import unpad
+from urllib3.util.connection import create_connection as _orig_create_connection
 
 # ── Encryption keys (extracted from the app) ──────────────────────────
 
@@ -61,6 +64,71 @@ CDN_URL_PATTERNS = {
 }
 
 URL_REGEX = re.compile(r"https?://[a-zA-Z0-9./?&=_\-:%]+")
+
+DEFAULT_DNS_SERVERS = ["223.5.5.5", "119.29.29.29"]
+
+_dns_cache: Dict[str, str] = {}
+
+
+def _dns_resolve(hostname: str, dns_servers: Optional[List[str]] = None) -> str:
+    if hostname in _dns_cache:
+        return _dns_cache[hostname]
+    servers = dns_servers or DEFAULT_DNS_SERVERS
+    for srv in servers:
+        try:
+            resolver = dns.resolver.Resolver()
+            resolver.nameservers = [srv]
+            resolver.lifetime = 8
+            answers = resolver.resolve(hostname, "A")
+            ip = answers[0].to_text()
+            _dns_cache[hostname] = ip
+            return ip
+        except Exception:
+            continue
+    try:
+        import socket
+        ip = socket.getaddrinfo(hostname, None, socket.AF_INET, socket.SOCK_STREAM)[0][4][0]
+        _dns_cache[hostname] = ip
+        return ip
+    except Exception as exc:
+        raise RuntimeError(f"Cannot resolve {hostname} via any DNS server: {exc}")
+
+
+def _patch_urllib3_dns(dns_servers: Optional[List[str]] = None):
+    def patched_create_connection(address, *args, **kwargs):
+        hostname, port = address
+        if hostname and not _is_ip(hostname):
+            try:
+                ip = _dns_resolve(hostname, dns_servers)
+                address = (ip, port)
+            except Exception:
+                pass
+        return _orig_create_connection(address, *args, **kwargs)
+
+    import urllib3.util.connection
+    urllib3.util.connection.create_connection = patched_create_connection
+
+    import urllib3.connection
+    if hasattr(urllib3.connection, "create_connection"):
+        urllib3.connection.create_connection = patched_create_connection
+
+
+def _is_ip(s: str) -> bool:
+    parts = s.split(".")
+    if len(parts) != 4:
+        return False
+    return all(p.isdigit() and 0 <= int(p) <= 255 for p in parts)
+
+
+def _patch_requests_sni():
+    from requests.adapters import HTTPAdapter
+    _orig_init_poolmanager = HTTPAdapter.init_poolmanager
+
+    def patched_init_poolmanager(self, *args, **kwargs):
+        kwargs.setdefault("server_hostname", None)
+        return _orig_init_poolmanager(self, *args, **kwargs)
+
+    HTTPAdapter.init_poolmanager = patched_init_poolmanager
 
 
 # ── Crypto ──────────────────────────────────────────────────────────────
@@ -111,6 +179,43 @@ def extract_strings(data: bytes, min_len: int = 4) -> List[str]:
     if len(buf) >= min_len:
         result.append(buf.decode(errors="ignore"))
     return result
+
+
+def extract_dns_from_apk(apk_path: str) -> List[str]:
+    dns_servers: List[str] = []
+    dat_paths = [
+        "assets/flutter_assets/assets/data/r.dat",
+        "assets/flutter_assets/assets/data/c.dat",
+    ]
+    ip_re = re.compile(r"^\s*-\s*(\d{1,3}\.\d{1,3}\.\d{1,3}\.\d{1,3})")
+    doh_re = re.compile(r"^\s*-\s*(https?://[^\s]+dns-query)")
+
+    with zipfile.ZipFile(apk_path, "r") as z:
+        for dp in dat_paths:
+            if dp not in z.namelist():
+                continue
+            try:
+                raw = z.read(dp)
+                ct = base64.b64decode(raw, validate=False)
+                cipher = AES.new(AES256_KEY, AES.MODE_CBC, AES256_IV)
+                pt = unpad(cipher.decrypt(ct), AES.block_size)
+                text = pt.decode("utf-8", errors="replace")
+            except Exception:
+                continue
+
+            for line in text.split("\n"):
+                m = ip_re.match(line)
+                if m:
+                    ip = m.group(1)
+                    if ip not in dns_servers:
+                        dns_servers.append(ip)
+                m2 = doh_re.match(line)
+                if m2:
+                    url = m2.group(1)
+                    if url not in dns_servers:
+                        dns_servers.append(url)
+
+    return dns_servers
 
 
 def _test_url(url: str, timeout: int = 8) -> bool:
@@ -353,7 +458,8 @@ def upload_to_gist(meta_content: str, v2ray_content: str, env: Dict[str, str]) -
 
 
 def save_cache(cache_path: str, config_urls: Dict[str, List[str]], app_data: Dict[str, Any],
-               app_name: str, plat: str, base_url: str, sub_url: str, headers: Dict[str, str]) -> None:
+               app_name: str, plat: str, base_url: str, sub_url: str, headers: Dict[str, str],
+               dns_servers: Optional[List[str]] = None) -> None:
     cache = {
         "config_urls": config_urls,
         "app_data": app_data,
@@ -362,6 +468,7 @@ def save_cache(cache_path: str, config_urls: Dict[str, List[str]], app_data: Dic
         "base_url": base_url,
         "sub_url": sub_url,
         "headers": headers,
+        "dns_servers": dns_servers or DEFAULT_DNS_SERVERS,
     }
     Path(cache_path).write_text(json.dumps(cache, ensure_ascii=False, indent=2), encoding="utf-8")
 
@@ -424,9 +531,11 @@ def main():
         base_url = cache["base_url"]
         sub_url = cache["sub_url"]
         headers = cache["headers"]
+        dns_servers = cache.get("dns_servers", DEFAULT_DNS_SERVERS)
         print(f"  Platform: {plat}")
         print(f"  API base: {base_url}")
         print(f"  Sub base: {sub_url}")
+        print(f"  DNS: {dns_servers}")
     else:
         apk_path = args.apk
         if not os.path.isfile(apk_path):
@@ -441,6 +550,16 @@ def main():
                 for u in urls:
                     print(f"    - {u}")
 
+        print("  Extracting DNS servers from APK ...")
+        dns_servers = extract_dns_from_apk(apk_path)
+        if dns_servers:
+            print(f"  DNS servers: {dns_servers}")
+        else:
+            dns_servers = DEFAULT_DNS_SERVERS
+            print(f"  DNS servers: {dns_servers} (default)")
+
+        _patch_urllib3_dns(dns_servers)
+
         print("[2/4] Downloading & decrypting app config ...")
         app_data, app_name, plat = fetch_app_config(config_urls)
         print(f"  Platform: {plat}")
@@ -451,8 +570,11 @@ def main():
         print(f"  Sub base: {sub_url}")
         print(f"  Headers:  {list(headers.keys())}")
 
-        save_cache(args.cache_file, config_urls, app_data, app_name, plat, base_url, sub_url, headers)
+        save_cache(args.cache_file, config_urls, app_data, app_name, plat, base_url, sub_url, headers, dns_servers)
         print(f"  Cache saved: {args.cache_file}")
+
+    if args.update_sub:
+        _patch_urllib3_dns(dns_servers)
 
     if args.update_sub:
         step_label = "[1/2]"
